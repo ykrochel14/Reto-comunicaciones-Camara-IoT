@@ -1,0 +1,64 @@
+import json
+import boto3
+
+S3_BUCKET = "esp32cam-fotos"
+DYNAMODB_TABLE = "esp32cam-detecciones"
+REGION = "us-east-2"
+
+dynamodb = boto3.resource("dynamodb", region_name=REGION)
+table = dynamodb.Table(DYNAMODB_TABLE)
+rekognition = boto3.client("rekognition", region_name=REGION)
+
+def lambda_handler(event, context):
+    try:
+        foto_id   = event["foto_id"]
+        s3_key    = event["s3_key"]
+        timestamp = event["timestamp"]
+
+        # ── detect_labels para contar por instancias ──────────────
+        labels_result = rekognition.detect_labels(
+            Image={"S3Object": {"Bucket": S3_BUCKET, "Name": s3_key}},
+            MaxLabels=50,
+            MinConfidence=55   # más bajo para no perder detecciones
+        )
+
+        personas_por_label = 0
+        for label in labels_result.get("Labels", []):
+            if label["Name"] == "Person":
+                instancias = label.get("Instances", [])
+                if instancias:
+                    # Contar instancias con confianza individual >= 60%
+                    personas_por_label = len([
+                        i for i in instancias
+                        if i.get("Confidence", 0) >= 60
+                    ])
+                else:
+                    # Rekognition detectó "Person" pero sin bounding boxes
+                    # (ocurre cuando están muy juntas) — mínimo 1
+                    personas_por_label = 1
+                break
+
+        # ── detect_faces para validar cuando están cerca ──────────
+        # Las caras son más fáciles de separar que los cuerpos
+        faces_result = rekognition.detect_faces(
+            Image={"S3Object": {"Bucket": S3_BUCKET, "Name": s3_key}},
+            Attributes=["DEFAULT"]
+        )
+        personas_por_cara = len(faces_result.get("FaceDetails", []))
+
+        # Tomar el mayor de los dos conteos
+        personas = max(personas_por_label, personas_por_cara)
+
+        print(f"Foto {foto_id}: labels={personas_por_label} caras={personas_por_cara} → final={personas}")
+
+        table.update_item(
+            Key={"id": foto_id, "timestamp": timestamp},
+            UpdateExpression="SET personas_detectadas = :p",
+            ExpressionAttributeValues={":p": personas}
+        )
+
+        return {"personas": personas}
+
+    except Exception as e:
+        print(f"ERROR Rekognition: {str(e)}")
+        return {"error": str(e)}
