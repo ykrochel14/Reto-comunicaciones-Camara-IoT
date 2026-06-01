@@ -1,0 +1,491 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ESP32-CAM Monitor</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=Rajdhani:wght@300;400;600;700&display=swap');
+
+  :root {
+    --bg:       #080c10;
+    --panel:    #0d1117;
+    --border:   #1a2535;
+    --accent:   #00e5ff;
+    --accent2:  #ff4b6e;
+    --green:    #00ff88;
+    --text:     #c8d8e8;
+    --dim:      #4a6080;
+    --glow:     0 0 20px rgba(0,229,255,0.3);
+  }
+
+  * { margin:0; padding:0; box-sizing:border-box; }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'Rajdhani', sans-serif;
+    min-height: 100vh;
+    overflow-x: hidden;
+  }
+
+  body::before {
+    content:'';
+    position:fixed;
+    inset:0;
+    background-image:
+      radial-gradient(circle at 20% 50%, rgba(0,229,255,0.03) 0%, transparent 50%),
+      radial-gradient(circle at 80% 20%, rgba(255,75,110,0.03) 0%, transparent 50%),
+      repeating-linear-gradient(0deg, transparent, transparent 40px, rgba(0,229,255,0.02) 40px, rgba(0,229,255,0.02) 41px),
+      repeating-linear-gradient(90deg, transparent, transparent 40px, rgba(0,229,255,0.02) 40px, rgba(0,229,255,0.02) 41px);
+    pointer-events:none;
+    z-index:0;
+  }
+
+  .container { position:relative; z-index:1; padding:24px; max-width:1400px; margin:0 auto; }
+
+  header {
+    display:flex;
+    align-items:center;
+    justify-content:space-between;
+    margin-bottom:28px;
+    padding-bottom:16px;
+    border-bottom:1px solid var(--border);
+  }
+
+  .logo { display:flex; align-items:center; gap:12px; }
+
+  .logo-icon {
+    width:40px; height:40px;
+    border:2px solid var(--accent);
+    border-radius:8px;
+    display:flex; align-items:center; justify-content:center;
+    font-size:20px;
+    animation: pulse 2s ease-in-out infinite;
+  }
+
+  @keyframes pulse {
+    0%,100% { box-shadow: 0 0 10px rgba(0,229,255,0.3); }
+    50%      { box-shadow: 0 0 25px rgba(0,229,255,0.7); }
+  }
+
+  h1 { font-size:22px; font-weight:700; letter-spacing:3px; text-transform:uppercase; color:var(--accent); }
+  .subtitle { font-size:12px; color:var(--dim); letter-spacing:2px; font-family:'Share Tech Mono'; }
+
+  .status-bar { display:flex; gap:20px; align-items:center; font-family:'Share Tech Mono'; font-size:12px; }
+  .status-dot { width:8px; height:8px; border-radius:50%; background:var(--dim); }
+  .status-dot.online { background:var(--green); animation: blink 1.5s ease-in-out infinite; box-shadow: 0 0 8px var(--green); }
+  @keyframes blink { 0%,100% { opacity:1; } 50% { opacity:0.3; } }
+
+  .config-bar {
+    display:flex; gap:10px; margin-bottom:20px;
+    background:var(--panel); border:1px solid var(--border);
+    border-radius:12px; padding:14px 16px;
+    align-items:center; flex-wrap:wrap;
+  }
+
+  .config-bar label { font-size:11px; color:var(--dim); letter-spacing:1px; text-transform:uppercase; white-space:nowrap; }
+
+  input[type=text] {
+    background:rgba(0,229,255,0.05); border:1px solid var(--border);
+    border-radius:6px; color:var(--text); font-family:'Share Tech Mono';
+    font-size:12px; padding:8px 12px; flex:1; min-width:260px;
+    outline:none; transition:border-color 0.2s;
+  }
+  input[type=text]:focus { border-color:var(--accent); }
+
+  button {
+    background:var(--accent); color:#000; border:none; border-radius:6px;
+    padding:8px 20px; font-family:'Rajdhani'; font-weight:700;
+    font-size:13px; letter-spacing:1px; cursor:pointer;
+    text-transform:uppercase; transition:all 0.2s; white-space:nowrap;
+  }
+  button:hover { background:var(--green); transform:translateY(-1px); }
+  button.danger { background:var(--accent2); }
+  button.danger:hover { background:#ff2040; }
+
+  .grid {
+    display:grid;
+    grid-template-columns: 1fr 340px;
+    grid-template-rows: auto auto;
+    gap:20px;
+  }
+
+  .panel { background:var(--panel); border:1px solid var(--border); border-radius:12px; overflow:hidden; }
+
+  .panel-header {
+    padding:12px 18px; border-bottom:1px solid var(--border);
+    display:flex; align-items:center; justify-content:space-between;
+    font-family:'Share Tech Mono'; font-size:11px;
+    letter-spacing:2px; color:var(--dim); text-transform:uppercase;
+  }
+  .panel-header span { color:var(--accent); }
+
+  .camera-panel { grid-row: 1 / 3; }
+
+  .camera-wrap {
+    position:relative; background:#000;
+    aspect-ratio:4/3;
+    display:flex; align-items:center; justify-content:center; overflow:hidden;
+  }
+
+  #camera-img { width:100%; height:100%; object-fit:cover; display:none; transform: rotate(180deg); }
+
+  .no-signal {
+    display:flex; flex-direction:column; align-items:center;
+    gap:12px; color:var(--dim); font-family:'Share Tech Mono'; font-size:13px;
+  }
+  .no-signal-icon { font-size:48px; opacity:0.3; }
+
+  .camera-wrap::after {
+    content:''; position:absolute; inset:0;
+    background: repeating-linear-gradient(0deg, transparent, transparent 2px, rgba(0,0,0,0.15) 2px, rgba(0,0,0,0.15) 4px);
+    pointer-events:none; z-index:2;
+  }
+
+  .corner { position:absolute; width:20px; height:20px; border-color:var(--accent); border-style:solid; opacity:0.7; z-index:3; }
+  .corner.tl { top:10px; left:10px;  border-width:2px 0 0 2px; }
+  .corner.tr { top:10px; right:10px; border-width:2px 2px 0 0; }
+  .corner.bl { bottom:10px; left:10px;  border-width:0 0 2px 2px; }
+  .corner.br { bottom:10px; right:10px; border-width:0 2px 2px 0; }
+
+  .cam-overlay {
+    position:absolute; bottom:14px; left:14px;
+    font-family:'Share Tech Mono'; font-size:11px;
+    color:rgba(0,229,255,0.8); z-index:3;
+    text-shadow:0 0 8px rgba(0,229,255,0.5);
+  }
+
+  .rec-dot {
+    position:absolute; top:14px; right:14px;
+    display:flex; align-items:center; gap:6px;
+    font-family:'Share Tech Mono'; font-size:10px;
+    color:var(--accent2); z-index:3;
+  }
+  .rec-circle {
+    width:8px; height:8px; background:var(--accent2);
+    border-radius:50%; animation: blink 1s ease-in-out infinite;
+    box-shadow: 0 0 6px var(--accent2);
+  }
+
+  .count-panel .panel-body { padding:28px 20px; text-align:center; }
+
+  .count-number {
+    font-size:96px; font-weight:700; color:var(--accent); line-height:1;
+    text-shadow: 0 0 40px rgba(0,229,255,0.5);
+    transition: all 0.4s ease; font-family:'Share Tech Mono';
+  }
+  .count-number.alert { color:var(--accent2); text-shadow: 0 0 40px rgba(255,75,110,0.5); }
+
+  .count-label { font-size:13px; letter-spacing:4px; color:var(--dim); text-transform:uppercase; margin-top:8px; }
+  .count-bar { margin-top:20px; height:4px; background:var(--border); border-radius:2px; overflow:hidden; }
+  .count-bar-fill { height:100%; background: linear-gradient(90deg, var(--accent), var(--green)); border-radius:2px; transition: width 0.5s ease; width:0%; }
+
+  .stats-panel .panel-body { padding:16px; display:flex; flex-direction:column; gap:12px; }
+
+  .stat-row {
+    display:flex; justify-content:space-between; align-items:center;
+    padding:10px 14px; background:rgba(0,229,255,0.03);
+    border:1px solid var(--border); border-radius:8px; font-size:13px;
+  }
+  .stat-label { color:var(--dim); letter-spacing:1px; font-size:11px; text-transform:uppercase; }
+  .stat-value { color:var(--text); font-family:'Share Tech Mono'; font-size:14px; }
+  .stat-value.accent { color:var(--accent); }
+  .stat-value.green  { color:var(--green); }
+
+  .history-panel { grid-column:1/3; }
+  .history-panel .panel-body { padding:16px; display:flex; gap:6px; align-items:flex-end; height:100px; overflow:hidden; }
+
+  .bar-wrap { flex:1; display:flex; flex-direction:column; align-items:center; gap:4px; height:100%; justify-content:flex-end; }
+  .bar { width:100%; background: linear-gradient(180deg, var(--accent), rgba(0,229,255,0.3)); border-radius:3px 3px 0 0; min-height:2px; transition: height 0.4s ease; }
+  .bar-label { font-family:'Share Tech Mono'; font-size:9px; color:var(--dim); }
+
+  .events-list { max-height:140px; overflow-y:auto; padding:0 16px 16px; }
+
+  .event-item {
+    display:flex; align-items:center; gap:10px;
+    padding:7px 10px; border-bottom:1px solid rgba(26,37,53,0.5);
+    font-size:12px; animation: fadeIn 0.3s ease;
+  }
+  @keyframes fadeIn { from { opacity:0; transform:translateX(-10px); } to { opacity:1; transform:translateX(0); } }
+
+  .event-time { font-family:'Share Tech Mono'; color:var(--dim); font-size:10px; min-width:70px; }
+  .event-count { color:var(--accent); font-family:'Share Tech Mono'; font-weight:700; min-width:24px; text-align:center; }
+  .event-badge { padding:2px 8px; border-radius:4px; font-size:10px; font-weight:600; text-transform:uppercase; letter-spacing:1px; }
+  .badge-ok    { background:rgba(0,255,136,0.15); color:var(--green); }
+  .badge-alert { background:rgba(255,75,110,0.15); color:var(--accent2); }
+
+  ::-webkit-scrollbar { width:4px; }
+  ::-webkit-scrollbar-track { background:transparent; }
+  ::-webkit-scrollbar-thumb { background:var(--border); border-radius:2px; }
+
+  @media (max-width:900px) {
+    .grid { grid-template-columns:1fr; }
+    .camera-panel { grid-row:auto; }
+    .history-panel { grid-column:1; }
+  }
+</style>
+</head>
+<body>
+<div class="container">
+
+  <header>
+    <div class="logo">
+      <div class="logo-icon">📷</div>
+      <div>
+        <h1>ESP32-CAM Monitor</h1>
+        <div class="subtitle">SISTEMA DE DETECCIÓN LTE · AWS</div>
+      </div>
+    </div>
+    <div class="status-bar">
+      <div class="status-dot" id="status-dot"></div>
+      <span id="status-text" style="font-family:'Share Tech Mono';font-size:12px;color:var(--dim)">DESCONECTADO</span>
+    </div>
+  </header>
+
+  <div class="config-bar">
+    <label>URL API Gateway</label>
+    <input type="text" id="api-url"
+      placeholder="https://xxxxxxxxxx.execute-api.us-east-2.amazonaws.com/prod"
+      value="https://o7g43jw7cg.execute-api.us-east-2.amazonaws.com/prod" />
+    <button onclick="iniciar()">Conectar</button>
+    <button class="danger" onclick="detener()">Detener</button>
+  </div>
+
+  <div class="grid">
+
+    <div class="panel camera-panel">
+      <div class="panel-header">
+        <span>FEED EN VIVO</span>
+        <span id="fps-display">-- FPS</span>
+      </div>
+      <div class="camera-wrap">
+        <div class="corner tl"></div>
+        <div class="corner tr"></div>
+        <div class="corner bl"></div>
+        <div class="corner br"></div>
+        <img id="camera-img" alt="Cámara ESP32" crossorigin="anonymous" />
+        <div class="no-signal" id="no-signal">
+          <div class="no-signal-icon">⬛</div>
+          <div>SIN SEÑAL</div>
+          <div style="font-size:10px;color:var(--dim)">Conecta para ver el feed</div>
+        </div>
+        <div class="cam-overlay" id="cam-time">--:--:-- UTC</div>
+        <div class="rec-dot" id="rec-indicator" style="display:none">
+          <div class="rec-circle"></div>
+          <span>EN VIVO</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel count-panel">
+      <div class="panel-header"><span>PERSONAS DETECTADAS</span></div>
+      <div class="panel-body">
+        <div class="count-number" id="count-number">--</div>
+        <div class="count-label">personas en escena</div>
+        <div class="count-bar"><div class="count-bar-fill" id="count-bar"></div></div>
+      </div>
+    </div>
+
+    <div class="panel stats-panel">
+      <div class="panel-header"><span>ESTADÍSTICAS</span></div>
+      <div class="panel-body">
+        <div class="stat-row">
+          <div class="stat-label">Última foto</div>
+          <div class="stat-value accent" id="stat-last">--</div>
+        </div>
+        <div class="stat-row">
+          <div class="stat-label">Total fotos</div>
+          <div class="stat-value" id="stat-total">0</div>
+        </div>
+        <div class="stat-row">
+          <div class="stat-label">Máx. personas</div>
+          <div class="stat-value green" id="stat-max">0</div>
+        </div>
+        <div class="stat-row">
+          <div class="stat-label">Promedio</div>
+          <div class="stat-value" id="stat-avg">0.0</div>
+        </div>
+        <div class="stat-row">
+          <div class="stat-label">Alertas (>5)</div>
+          <div class="stat-value" id="stat-alerts" style="color:var(--accent2)">0</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel history-panel">
+      <div class="panel-header"><span>HISTORIAL</span><span>últimas 20 detecciones</span></div>
+      <div class="panel-body" id="bar-chart"></div>
+    </div>
+
+    <div class="panel" style="grid-column:1/3;">
+      <div class="panel-header"><span>REGISTRO DE EVENTOS</span><span id="event-count-label">0 eventos</span></div>
+      <div class="events-list" id="events-list">
+        <div class="event-item" style="color:var(--dim);font-size:11px;font-family:'Share Tech Mono'">
+          Esperando conexión...
+        </div>
+      </div>
+    </div>
+
+  </div>
+</div>
+
+<script>
+  let polling = false;
+  let pollInterval = null;
+  let totalFotos = 0;
+  let maxPersonas = 0;
+  let totalPersonas = 0;
+  let alertas = 0;
+  let historial = [];
+  let lastPersonas = '--';
+  const ALERTA_UMBRAL = 5;
+
+  // FPS counter
+  let fpsFrames = 0;
+  let fpsLast = Date.now();
+
+  // Reloj UTC
+  setInterval(() => {
+    document.getElementById('cam-time').textContent =
+      new Date().toUTCString().slice(17, 25) + ' UTC';
+  }, 1000);
+
+  function iniciar() {
+    const url = document.getElementById('api-url').value.trim();
+    if (!url) { alert('Ingresa la URL del API Gateway'); return; }
+    polling = true;
+    setOnline(true);
+    addEvent('Sistema iniciado', null, 'ok');
+    fetchUltima(url);
+    pollInterval = setInterval(() => fetchUltima(url), 500);
+  }
+
+  function detener() {
+    polling = false;
+    clearInterval(pollInterval);
+    setOnline(false);
+    document.getElementById('rec-indicator').style.display = 'none';
+    addEvent('Sistema detenido', null, 'ok');
+  }
+
+  async function fetchUltima(baseUrl) {
+    try {
+      const url = baseUrl.replace(/\/$/, '') + '/ultima';
+      const res = await fetch(url, { cache: 'no-store' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (data && data.foto_url) {
+        actualizarDashboard(data);
+      }
+    } catch (err) {
+      console.error('Error fetch:', err.message);
+    }
+  }
+
+  function actualizarDashboard(data) {
+    const personas = parseInt(data.personas ?? -1);
+    const fotoUrl  = data.foto_url || null;
+    const ts       = data.timestamp || new Date().toISOString();
+
+    // Precargar imagen nueva y mostrarla solo cuando esté lista
+    if (fotoUrl) {
+      const newImg = new Image();
+      newImg.crossOrigin = 'anonymous';
+      newImg.onload = () => {
+        const img = document.getElementById('camera-img');
+        img.src = newImg.src;
+        img.style.display = 'block';
+        document.getElementById('no-signal').style.display = 'none';
+        document.getElementById('rec-indicator').style.display = 'flex';
+
+        // Calcular FPS
+        fpsFrames++;
+        const now = Date.now();
+        if (now - fpsLast >= 1000) {
+          document.getElementById('fps-display').textContent = fpsFrames + ' FPS';
+          fpsFrames = 0;
+          fpsLast = now;
+        }
+      };
+      newImg.onerror = () => {
+        console.warn('Error cargando imagen:', fotoUrl);
+      };
+      // Forzar no-cache con parámetro único
+      newImg.src = fotoUrl + '?nc=' + Date.now();
+    }
+
+    // Actualizar contador — mantener último valor si personas es -1
+    if (personas >= 0) {
+      lastPersonas = personas;
+      const numEl = document.getElementById('count-number');
+      numEl.textContent = personas;
+      numEl.className = 'count-number' + (personas >= ALERTA_UMBRAL ? ' alert' : '');
+      const pct = Math.min((personas / 10) * 100, 100);
+      document.getElementById('count-bar').style.width = pct + '%';
+
+      totalPersonas += personas;
+      maxPersonas = Math.max(maxPersonas, personas);
+      if (personas >= ALERTA_UMBRAL) alertas++;
+      historial.push(personas);
+      if (historial.length > 20) historial.shift();
+      renderBars();
+      addEvent(ts.slice(11,19), personas, personas >= ALERTA_UMBRAL ? 'alert' : 'ok');
+    }
+
+    // Estadísticas
+    totalFotos++;
+    document.getElementById('stat-last').textContent  = ts.slice(11,19) + ' UTC';
+    document.getElementById('stat-total').textContent = totalFotos;
+    document.getElementById('stat-max').textContent   = maxPersonas;
+    document.getElementById('stat-avg').textContent   = totalFotos > 0 ? (totalPersonas / totalFotos).toFixed(1) : '0.0';
+    document.getElementById('stat-alerts').textContent = alertas;
+  }
+
+  function renderBars() {
+    const container = document.getElementById('bar-chart');
+    const maxVal = Math.max(...historial, 1);
+    container.innerHTML = '';
+    historial.forEach(val => {
+      const pct = (val / maxVal) * 80;
+      const wrap = document.createElement('div');
+      wrap.className = 'bar-wrap';
+      wrap.innerHTML = `
+        <div class="bar" style="height:${Math.max(pct,2)}px" title="${val} personas"></div>
+        <div class="bar-label">${val}</div>
+      `;
+      container.appendChild(wrap);
+    });
+  }
+
+  function addEvent(time, count, type) {
+    const list = document.getElementById('events-list');
+    if (list.children.length === 1 && list.children[0].style.color) list.innerHTML = '';
+    const item = document.createElement('div');
+    item.className = 'event-item';
+    const badge = count !== null
+      ? `<span class="event-badge badge-${type}">${type === 'alert' ? '⚠ ALERTA' : '✓ OK'}</span>`
+      : `<span class="event-badge badge-ok">ℹ INFO</span>`;
+    item.innerHTML = `
+      <span class="event-time">${time}</span>
+      ${count !== null ? `<span class="event-count">${count}</span>` : '<span class="event-count">--</span>'}
+      <span style="flex:1;font-size:11px;color:var(--dim)">
+        ${count !== null ? `${count} persona${count!==1?'s':''} detectada${count!==1?'s':''}` : time}
+      </span>
+      ${badge}
+    `;
+    list.insertBefore(item, list.firstChild);
+    while (list.children.length > 50) list.removeChild(list.lastChild);
+    document.getElementById('event-count-label').textContent = list.children.length + ' eventos';
+  }
+
+  function setOnline(on) {
+    const dot  = document.getElementById('status-dot');
+    const text = document.getElementById('status-text');
+    dot.className = 'status-dot' + (on ? ' online' : '');
+    text.textContent = on ? 'EN LÍNEA' : 'DESCONECTADO';
+    text.style.color = on ? 'var(--green)' : 'var(--dim)';
+  }
+</script>
+</body>
+</html>
