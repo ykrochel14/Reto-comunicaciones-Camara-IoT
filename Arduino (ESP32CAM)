@@ -1,0 +1,472 @@
+#include "esp_camera.h"
+#include <Arduino.h>
+
+// =====================
+// CONFIGURACION A7608
+// =====================
+#define SIM_TX   14
+#define SIM_RX   15
+#define SIM_BAUD 921600
+
+// =====================
+// URL API GATEWAY
+// =====================
+const char* API_URL  = "https://o7g43jw7cg.execute-api.us-east-2.amazonaws.com/prod/foto";
+const char* API_HOST = "o7g43jw7cg.execute-api.us-east-2.amazonaws.com";
+
+// =====================
+// CAMARA AI THINKER
+// =====================
+#define PWDN_GPIO_NUM     32
+#define RESET_GPIO_NUM    -1
+#define XCLK_GPIO_NUM      0
+#define SIOD_GPIO_NUM     26
+#define SIOC_GPIO_NUM     27
+#define Y9_GPIO_NUM       35
+#define Y8_GPIO_NUM       34
+#define Y7_GPIO_NUM       39
+#define Y6_GPIO_NUM       36
+#define Y5_GPIO_NUM       21
+#define Y4_GPIO_NUM       19
+#define Y3_GPIO_NUM       18
+#define Y2_GPIO_NUM        5
+#define VSYNC_GPIO_NUM    25
+#define HREF_GPIO_NUM     23
+#define PCLK_GPIO_NUM     22
+
+HardwareSerial sim(1);
+bool httpIniciado = false;
+int errorCount    = 0;
+unsigned long lastPhotoTime = 0;
+
+// ============================================================
+// UTILIDADES AT
+// ============================================================
+
+// Enviar comando AT y esperar OK/ERROR con salida rápida
+String sendAT(const char* cmd, int timeout = 1500) {
+  while (sim.available()) sim.read();
+  sim.println(cmd);
+  String resp = "";
+  long t = millis();
+  while (millis() - t < timeout) {
+    while (sim.available()) {
+      char c = sim.read();
+      resp += c;
+      if (resp.endsWith("OK\r\n") || resp.endsWith("ERROR\r\n") ||
+          resp.indexOf("DOWNLOAD") != -1) {
+        return resp;
+      }
+    }
+  }
+  return resp;
+}
+
+// Extraer el primer valor entre dos marcadores de texto
+String extraerValor(String texto, String inicio, String fin = "\r\n") {
+  int idxI = texto.indexOf(inicio);
+  if (idxI == -1) return "No disponible";
+  idxI += inicio.length();
+  int idxF = texto.indexOf(fin, idxI);
+  if (idxF == -1) idxF = texto.length();
+  String val = texto.substring(idxI, idxF);
+  val.trim();
+  return val;
+}
+
+// ============================================================
+// DIAGNÓSTICO LTE — se ejecuta una vez al inicio
+// ============================================================
+void diagnosticoLTE() {
+  Serial.println();
+  Serial.println("========================================");
+  Serial.println("       DIAGNÓSTICO LTE — A7608SA-H      ");
+  Serial.println("========================================");
+
+  // ── MÓDULO / SIM ─────────────────────────────────────────
+  Serial.println("\nMÓDULO / SIM");
+
+  // IMEI
+  String imei = sendAT("AT+CGSN", 2000);
+  imei = extraerValor(imei, "\r\n", "\r\n");
+  Serial.print("IMEI      : ");
+  Serial.println(imei);
+
+  // ICCID de la SIM
+  String iccid = sendAT("AT+ICCID", 2000);
+  if (iccid.indexOf("+ICCID:") != -1) {
+    iccid = extraerValor(iccid, "+ICCID: ");
+  } else {
+    iccid = "No disponible";
+  }
+  Serial.print("ICCID     : ");
+  Serial.println(iccid);
+
+  // Estado del módem (CPAS)
+  String cpas = sendAT("AT+CPAS", 2000);
+  String cpasVal = extraerValor(cpas, "+CPAS: ");
+  String cpasDesc = "Desconocido";
+  if (cpasVal == "0") cpasDesc = "Listo (0)";
+  else if (cpasVal == "2") cpasDesc = "Desconocido (2)";
+  else if (cpasVal == "3") cpasDesc = "Llamada en curso (3)";
+  else if (cpasVal == "4") cpasDesc = "Durmiendo (4)";
+  Serial.print("Estado (CPAS): ");
+  Serial.println(cpasDesc);
+
+  Serial.println("----------------------------------------");
+
+  // ── RED ──────────────────────────────────────────────────
+  Serial.println("RED");
+
+  // Operador (código MCC+MNC)
+  String cops = sendAT("AT+COPS?", 3000);
+  String operador = "No registrado";
+  if (cops.indexOf("+COPS:") != -1) {
+    // Formato: +COPS: 0,2,"732123",7  (modo,formato,operador,tecnología)
+    int ini = cops.indexOf("\"");
+    int fin = cops.indexOf("\"", ini + 1);
+    if (ini != -1 && fin != -1) {
+      operador = cops.substring(ini + 1, fin);
+    }
+  }
+  Serial.print("Operador  : ");
+  Serial.println(operador);
+
+  // Tecnología de red
+  String creg = sendAT("AT+CREG?", 2000);
+  String tech  = "Desconocida";
+  // AT+CNSMOD da la tecnología de acceso de forma más explícita
+  String cnsmod = sendAT("AT+CNSMOD?", 2000);
+  if (cnsmod.indexOf("+CNSMOD:") != -1) {
+    String modeVal = extraerValor(cnsmod, "+CNSMOD: ");
+    // El segundo campo es la tecnología
+    int comma = modeVal.indexOf(",");
+    if (comma != -1) modeVal = modeVal.substring(comma + 1);
+    modeVal.trim();
+    if      (modeVal == "0") tech = "No servicio";
+    else if (modeVal == "1") tech = "GSM (2G)";
+    else if (modeVal == "3") tech = "EGPRS (2.5G)";
+    else if (modeVal == "5") tech = "WCDMA (3G)";
+    else if (modeVal == "7") tech = "LTE (4G)";
+    else if (modeVal == "9") tech = "LTE-CA (4G+)";
+    else                     tech = "Modo " + modeVal;
+  }
+  Serial.print("Tecnología: ");
+  Serial.println(tech);
+
+  // Protocolo
+  Serial.println("Protocolo : HTTP/1.1 (AT+HTTP)");
+
+  // IP local
+  String ip = sendAT("AT+CGPADDR=1", 3000);
+  String ipVal = extraerValor(ip, "+CGPADDR: 1,");
+  Serial.print("IP local  : ");
+  Serial.println(ipVal);
+
+  Serial.println("----------------------------------------");
+
+  // ── SEÑAL ────────────────────────────────────────────────
+  Serial.println("SEÑAL");
+
+  String csq = sendAT("AT+CSQ", 2000);
+  String csqVal = extraerValor(csq, "+CSQ: ", ",");
+  int rssiRaw = csqVal.toInt();
+
+  // Convertir RSSI raw a dBm: dBm = -113 + 2*raw
+  String rssiDbm = "N/D";
+  String calidad = "Sin dato";
+  if (rssiRaw != 99) {
+    int dbm = -113 + (2 * rssiRaw);
+    rssiDbm = String(dbm) + " dBm";
+    if      (dbm >= -65)  calidad = "Excelente";
+    else if (dbm >= -75)  calidad = "Buena";
+    else if (dbm >= -85)  calidad = "Aceptable";
+    else if (dbm >= -95)  calidad = "Débil";
+    else                  calidad = "Muy débil";
+  }
+
+  Serial.print("RSSI raw  : ");
+  Serial.print(rssiRaw);
+  Serial.println(" (0-31, 99=sin dato)  [AT+CSQ]");
+  Serial.print("RSSI dBm  : ");
+  Serial.println(rssiDbm);
+  Serial.print("Calidad   : ");
+  Serial.println(calidad);
+
+  Serial.println("----------------------------------------");
+
+  // ── CONECTIVIDAD ─────────────────────────────────────────
+  Serial.println("CONECTIVIDAD");
+  Serial.print("Servidor  : ");
+  Serial.println(API_HOST);
+
+  // Medir latencia enviando una petición HTTP mínima y cronometrando
+  Serial.print("Latencia  : midiendo");
+
+  // Terminar cualquier sesión previa
+  sendAT("AT+HTTPTERM", 1000);
+  delay(200);
+  sendAT("AT+HTTPINIT", 3000);
+  sendAT("AT+HTTPPARA=\"CID\",1", 800);
+
+  // URL de prueba: GET al host del API (devuelve 403 pero mide la RTT)
+  String pingUrl = "AT+HTTPPARA=\"URL\",\"https://";
+  pingUrl += API_HOST;
+  pingUrl += "/prod\"";
+  sendAT(pingUrl.c_str(), 1500);
+
+  unsigned long t0 = millis();
+  sim.println("AT+HTTPACTION=0");  // GET
+  String latResp = "";
+  long tl = millis();
+  while (millis() - tl < 12000) {
+    while (sim.available()) latResp += (char)sim.read();
+    if (latResp.indexOf("+HTTPACTION") != -1) break;
+    delay(20);
+  }
+  unsigned long latencia = millis() - t0;
+  sendAT("AT+HTTPTERM", 800);
+
+  Serial.println();
+  Serial.print("Latencia  : ");
+  if (latResp.indexOf("+HTTPACTION") != -1) {
+    Serial.print(latencia);
+    Serial.println(" ms");
+  } else {
+    Serial.println("Timeout (sin respuesta)");
+  }
+
+  Serial.println("========================================");
+  Serial.println();
+}
+
+// ============================================================
+// CÁMARA
+// ============================================================
+bool initCamera() {
+  camera_config_t config;
+  config.ledc_channel = LEDC_CHANNEL_0;
+  config.ledc_timer   = LEDC_TIMER_0;
+  config.pin_d0       = Y2_GPIO_NUM;
+  config.pin_d1       = Y3_GPIO_NUM;
+  config.pin_d2       = Y4_GPIO_NUM;
+  config.pin_d3       = Y5_GPIO_NUM;
+  config.pin_d4       = Y6_GPIO_NUM;
+  config.pin_d5       = Y7_GPIO_NUM;
+  config.pin_d6       = Y8_GPIO_NUM;
+  config.pin_d7       = Y9_GPIO_NUM;
+  config.pin_xclk     = XCLK_GPIO_NUM;
+  config.pin_pclk     = PCLK_GPIO_NUM;
+  config.pin_vsync    = VSYNC_GPIO_NUM;
+  config.pin_href     = HREF_GPIO_NUM;
+  config.pin_sccb_sda = SIOD_GPIO_NUM;
+  config.pin_sccb_scl = SIOC_GPIO_NUM;
+  config.pin_pwdn     = PWDN_GPIO_NUM;
+  config.pin_reset    = RESET_GPIO_NUM;
+  config.xclk_freq_hz = 20000000;
+  config.pixel_format = PIXFORMAT_JPEG;
+  config.frame_size   = FRAMESIZE_QVGA;
+  config.jpeg_quality = 12;
+  config.fb_count     = 2;
+  config.fb_location  = CAMERA_FB_IN_PSRAM;
+  config.grab_mode    = CAMERA_GRAB_LATEST;
+
+  esp_err_t err = esp_camera_init(&config);
+  if (err != ESP_OK) {
+    Serial.printf("Camera fail: 0x%x\n", err);
+    return false;
+  }
+
+  sensor_t* s = esp_camera_sensor_get();
+  s->set_brightness(s, 1);
+  s->set_contrast(s, 1);
+  s->set_saturation(s, 0);
+  s->set_sharpness(s, 1);
+  s->set_whitebal(s, 1);
+  s->set_awb_gain(s, 1);
+  s->set_exposure_ctrl(s, 1);
+  s->set_aec2(s, 1);
+
+  Serial.println("Camara OK");
+  return true;
+}
+
+// ============================================================
+// LTE
+// ============================================================
+bool setBaudrate(int baud) {
+  sim.updateBaudRate(115200);
+  delay(100);
+  sendAT("AT");
+  String cmd = "AT+IPR=" + String(baud);
+  sendAT(cmd.c_str(), 1000);
+  delay(100);
+  sim.updateBaudRate(baud);
+  delay(100);
+  String resp = sendAT("AT", 1000);
+  if (resp.indexOf("OK") != -1) {
+    Serial.printf("Baudrate → %d baud\n", baud);
+    return true;
+  }
+  Serial.println("Baudrate alto no soportado, usando 115200");
+  sim.updateBaudRate(115200);
+  return false;
+}
+
+bool initLTE() {
+  Serial.println("Iniciando LTE...");
+  delay(2000);
+
+  sendAT("AT");
+  sendAT("ATE0");
+  sendAT("AT+CMEE=2");
+
+  int intentos = 0;
+  while (intentos < 15) {
+    String resp = sendAT("AT+CREG?", 2000);
+    if (resp.indexOf("0,1") != -1 || resp.indexOf("0,5") != -1) {
+      Serial.println("Red OK");
+      break;
+    }
+    delay(3000);
+    intentos++;
+  }
+
+  sendAT("AT+CGDCONT=1,\"IP\",\"internet.colombiamovil.com.co\"", 3000);
+  sendAT("AT+CGACT=1,1", 8000);
+  delay(1000);
+
+  String resp = sendAT("AT+CGPADDR=1", 3000);
+  if (resp.indexOf("0.0.0.0") != -1 || resp.length() < 10) {
+    Serial.println("Sin IP");
+    return false;
+  }
+  Serial.println("LTE OK");
+  return true;
+}
+
+// ============================================================
+// HTTP
+// ============================================================
+bool initHTTP() {
+  sendAT("AT+HTTPTERM", 1000);
+
+  String resp = sendAT("AT+HTTPINIT", 3000);
+  if (resp.indexOf("OK") == -1) return false;
+
+  sendAT("AT+HTTPPARA=\"CID\",1", 800);
+
+  String urlCmd = "AT+HTTPPARA=\"URL\",\"" + String(API_URL) + "\"";
+  resp = sendAT(urlCmd.c_str(), 1500);
+  if (resp.indexOf("OK") == -1) {
+    sendAT("AT+HTTPTERM", 800);
+    return false;
+  }
+
+  sendAT("AT+HTTPPARA=\"CONTENT\",\"image/jpeg\"", 800);
+  httpIniciado = true;
+  Serial.println("HTTP OK");
+  return true;
+}
+
+// ============================================================
+// ENVÍO DE FOTO
+// ============================================================
+bool sendPhoto(uint8_t* buf, size_t len) {
+  if (!httpIniciado) {
+    if (!initHTTP()) return false;
+  }
+
+  String dataCmd = "AT+HTTPDATA=" + String(len) + ",8000";
+  String resp = sendAT(dataCmd.c_str(), 2000);
+  if (resp.indexOf("DOWNLOAD") == -1) {
+    Serial.println("ERROR HTTPDATA");
+    httpIniciado = false;
+    return false;
+  }
+
+  size_t sent = 0;
+  while (sent < len) {
+    size_t chunk = min((size_t)4096, len - sent);
+    sim.write(buf + sent, chunk);
+    sent += chunk;
+  }
+
+  sim.flush();
+  delay(50);
+
+  while (sim.available()) sim.read();
+  sim.println("AT+HTTPACTION=1");
+
+  String result = "";
+  long t = millis();
+  while (millis() - t < 10000) {
+    while (sim.available()) result += (char)sim.read();
+    if (result.indexOf("+HTTPACTION") != -1) break;
+    delay(10);
+  }
+
+  if (result.indexOf(",200,") != -1) {
+    errorCount = 0;
+    unsigned long elapsed = millis() - lastPhotoTime;
+    lastPhotoTime = millis();
+    Serial.printf("OK — %lums\n", elapsed);
+    return true;
+  } else if (result.indexOf(",71") != -1) {
+    Serial.println("Timeout red — reiniciando HTTP");
+    httpIniciado = false;
+    sendAT("AT+HTTPTERM", 800);
+    errorCount++;
+    return false;
+  } else {
+    Serial.println("Error: " + result);
+    errorCount++;
+    if (errorCount >= 4) {
+      httpIniciado = false;
+      sendAT("AT+HTTPTERM", 800);
+      errorCount = 0;
+    }
+    return false;
+  }
+}
+
+// ============================================================
+// SETUP
+// ============================================================
+void setup() {
+  Serial.begin(115200);
+  sim.begin(115200, SERIAL_8N1, SIM_RX, SIM_TX);
+
+  if (!initCamera()) while (true) delay(1000);
+
+  if (!initLTE()) {
+    delay(5000);
+    ESP.restart();
+  }
+
+  // Subir baudrate UART
+  setBaudrate(921600);
+
+  // ── Diagnóstico LTE (antes del primer envío) ──
+  diagnosticoLTE();
+
+  initHTTP();
+  lastPhotoTime = millis();
+  Serial.println("Sistema listo. Enviando fotos...");
+}
+
+// ============================================================
+// LOOP
+// ============================================================
+void loop() {
+  camera_fb_t* fb = esp_camera_fb_get();
+  if (!fb) {
+    delay(100);
+    return;
+  }
+
+  bool ok = sendPhoto(fb->buf, fb->len);
+  esp_camera_fb_return(fb);
+
+  if (!ok) delay(500);
+}
