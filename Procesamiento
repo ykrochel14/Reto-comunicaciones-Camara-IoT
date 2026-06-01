@@ -1,0 +1,120 @@
+import json
+import boto3
+import io
+from PIL import Image, ImageDraw, ImageFont
+
+S3_BUCKET = "esp32cam-fotos"
+DYNAMODB_TABLE = "esp32cam-detecciones"
+REGION = "us-east-2"
+
+dynamodb = boto3.resource("dynamodb", region_name=REGION)
+table = dynamodb.Table(DYNAMODB_TABLE)
+rekognition = boto3.client("rekognition", region_name=REGION)
+s3 = boto3.client("s3", region_name=REGION)
+
+def lambda_handler(event, context):
+    try:
+        foto_id   = event["foto_id"]
+        s3_key    = event["s3_key"]
+        timestamp = event["timestamp"]
+
+        # ── Descargar imagen original de S3 ───────────────────────
+        s3_obj = s3.get_object(Bucket=S3_BUCKET, Key=s3_key)
+        imagen_bytes = s3_obj["Body"].read()
+
+        # ── detect_labels ─────────────────────────────────────────
+        labels_result = rekognition.detect_labels(
+            Image={"S3Object": {"Bucket": S3_BUCKET, "Name": s3_key}},
+            MaxLabels=50,
+            MinConfidence=55
+        )
+
+        personas_por_label = 0
+        bboxes_personas = []
+
+        for label in labels_result.get("Labels", []):
+            if label["Name"] == "Person":
+                instancias = label.get("Instances", [])
+                if instancias:
+                    validas = [i for i in instancias if i.get("Confidence", 0) >= 60]
+                    personas_por_label = len(validas)
+                    bboxes_personas = [i["BoundingBox"] for i in validas]
+                else:
+                    personas_por_label = 1
+                break
+
+        # ── detect_faces ──────────────────────────────────────────
+        faces_result = rekognition.detect_faces(
+            Image={"S3Object": {"Bucket": S3_BUCKET, "Name": s3_key}},
+            Attributes=["DEFAULT"]
+        )
+        bboxes_caras = [f["BoundingBox"] for f in faces_result.get("FaceDetails", [])]
+        personas_por_cara = len(bboxes_caras)
+
+        personas = max(personas_por_label, personas_por_cara)
+
+        # ── Dibujar bounding boxes sobre la imagen ────────────────
+        imagen_procesada = dibujar_boxes(
+            imagen_bytes,
+            bboxes_personas,   # cajas verdes — cuerpos
+            bboxes_caras       # cajas cyan — caras
+        )
+
+        # ── Guardar imagen procesada en S3 (clave diferente) ──────
+        s3_key_procesada = s3_key.replace(".jpg", "_detectado.jpg")
+        foto_url_procesada = f"https://{S3_BUCKET}.s3.{REGION}.amazonaws.com/{s3_key_procesada}"
+
+        s3.put_object(
+            Bucket=S3_BUCKET,
+            Key=s3_key_procesada,
+            Body=imagen_procesada,
+            ContentType="image/jpeg"
+        )
+
+        print(f"Foto {foto_id}: labels={personas_por_label} caras={personas_por_cara} → final={personas}")
+
+        # ── Actualizar DynamoDB con conteo Y url de imagen procesada
+        table.update_item(
+            Key={"id": foto_id, "timestamp": timestamp},
+            UpdateExpression="SET personas_detectadas = :p, foto_url_procesada = :u",
+            ExpressionAttributeValues={
+                ":p": personas,
+                ":u": foto_url_procesada
+            }
+        )
+
+        return {"personas": personas, "foto_url_procesada": foto_url_procesada}
+
+    except Exception as e:
+        print(f"ERROR Rekognition: {str(e)}")
+        return {"error": str(e)}
+
+
+def dibujar_boxes(imagen_bytes, bboxes_cuerpos, bboxes_caras):
+    """Dibuja bounding boxes sobre la imagen JPEG y devuelve bytes"""
+    imagen = Image.open(io.BytesIO(imagen_bytes)).convert("RGB")
+    draw = ImageDraw.Draw(imagen)
+    ancho, alto = imagen.size
+
+    # Cajas verdes — cuerpos completos detectados por detect_labels
+    for bb in bboxes_cuerpos:
+        x1 = int(bb["Left"]   * ancho)
+        y1 = int(bb["Top"]    * alto)
+        x2 = int((bb["Left"]  + bb["Width"])  * ancho)
+        y2 = int((bb["Top"]   + bb["Height"]) * alto)
+        draw.rectangle([x1, y1, x2, y2], outline=(0, 255, 0), width=2)
+        draw.text((x1 + 3, y1 + 2), "Person", fill=(0, 255, 0))
+
+    # Cajas cyan — caras detectadas por detect_faces
+    for bb in bboxes_caras:
+        x1 = int(bb["Left"]   * ancho)
+        y1 = int(bb["Top"]    * alto)
+        x2 = int((bb["Left"]  + bb["Width"])  * ancho)
+        y2 = int((bb["Top"]   + bb["Height"]) * alto)
+        draw.rectangle([x1, y1, x2, y2], outline=(0, 255, 255), width=2)
+        draw.text((x1 + 3, y1 + 2), "Face", fill=(0, 255, 255))
+
+    # Guardar como JPEG en memoria
+    buffer = io.BytesIO()
+    imagen.save(buffer, format="JPEG", quality=85)
+    return buffer.getvalue()
